@@ -336,3 +336,20 @@ fn cancelled_streams_make_room_once_acknowledged() {
 		assert_eq!(pair.server_streams(server_ch).remote_open_streams(Dir::Bi), 0);
 	}
 }
+
+/// Our own `max_streams` stops our opens even though the peer's limit has room
+#[test]
+fn opens_stop_at_our_own_limit_below_the_peers() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected_with(
+		|t| t.limits.max_streams = NonZeroU64::new(10),
+		|t| t.limits.max_streams = NonZeroU64::new(3),
+	);
+	assert_eq!(pair.server_conn_mut(server_ch).max_concurrent_streams(Dir::Uni), 10);
+	let streams = openable(&mut pair, client_ch);
+	assert_eq!(streams.len(), 3);
+
+	// Room returns only once the peer acknowledged the streams' ends.
+	finish_all(&mut pair, client_ch, server_ch, &streams);
+	assert_eq!(openable(&mut pair, client_ch).len(), 3);
+}

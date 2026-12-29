@@ -701,3 +701,213 @@ fn late_viewer_drains_after_publisher_close() {
 		assert!(late.recv_group().await.unwrap().is_none());
 	});
 }
+
+/// Repro: a room where every participant publishes one audio track over its own connection and
+/// one viewer hears them all, on a relay whose `quic.max_streams` is `cap`.
+#[test]
+fn stream_cap_repro() {
+	let var = |name: &str, default: &str| -> Vec<u64> {
+		std::env::var(name)
+			.unwrap_or(default.into())
+			.split(',')
+			.map(|v| v.parse().unwrap())
+			.collect()
+	};
+	println!("max_streams  tracks  rtt_ms  frames_sent  delivered  p50_ms  p99_ms  max_ms  over_200ms  groups_short");
+	for &cap in &var("CAP", "100,10000") {
+		for &tracks in &var("TRACKS", "60") {
+			for &rtt in &var("RTT", "100") {
+				*ARGS.lock().unwrap() = (cap, tracks, rtt);
+				memory::run(|| {
+					let (cap, tracks, rtt) = *ARGS.lock().unwrap();
+					room(cap, tracks, rtt)
+				});
+			}
+		}
+	}
+}
+
+static ARGS: std::sync::Mutex<(u64, u64, u64)> = std::sync::Mutex::new((0, 0, 0));
+
+async fn room(cap: u64, tracks: u64, rtt: u64) {
+	use std::cell::RefCell;
+	use std::rc::Rc;
+	const FRAME_MS: u64 = 20;
+	const PER_GROUP: u64 = 5;
+	const GROUPS: u64 = 120;
+	/// Groups each track sends before measuring, while the viewer joins.
+	const WARMUP: u64 = 20;
+	/// A 64 kb/s Opus packet.
+	const PACKET: usize = 160;
+
+	let network = Network::new(1);
+	let auth = memory::public(&[""], &[], &[]);
+	let cluster = memory::start(memory::cluster(), moq_tokio::connect::Config::default()).await;
+	let mut server = moq_tokio::server::Config::default();
+	server.quic.max_streams = Some(cap);
+	let relay = serve_on(&network, SocketAddr::new(ip(1), PORT), &cluster, &auth, server).await;
+	let clean = |a: SocketAddr, b: SocketAddr, rtt: u64| {
+		let path = Path {
+			latency: Duration::from_micros(rtt * 500),
+			link: Link::default(),
+		};
+		network.path(a, b, |p| *p = path.clone());
+		network.path(b, a, |p| *p = path);
+	};
+	let epoch = kio::clock::now();
+	let ms = move || (kio::clock::now() - epoch).as_micros() as f64 / 1000.0;
+
+	let mut held = Vec::new();
+	let mut sources = Vec::new();
+	for index in 0..tracks {
+		let host = IpAddr::V4(Ipv4Addr::new(10, 0, 1, index as u8 + 1));
+		clean(SocketAddr::new(host, CLIENT_PORT), relay.addr, 20);
+		let origin = moq_tokio::origin::spawn();
+		let broadcast = origin
+			.route(format!("room/{index}"), moq_net::origin::RouteOptions::default())
+			.unwrap();
+		let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
+		let track = broadcast.broadcast().create_track("audio", info).unwrap();
+		broadcast.announce().unwrap();
+		let session = client(&network, host, &relay)
+			.with_publisher(&origin)
+			.connect(url(&relay))
+			.await
+			.unwrap();
+		sources.push(track);
+		held.push((origin, broadcast, session));
+	}
+
+	clean(SocketAddr::new(SUBSCRIBER, CLIENT_PORT), relay.addr, rtt);
+	let viewer = moq_tokio::origin::spawn();
+	let _subscriber = client(&network, SUBSCRIBER, &relay)
+		.with_subscriber(viewer.clone())
+		.connect(url(&relay))
+		.await
+		.unwrap();
+
+	// (latency in ms) per delivered frame, and groups that ended early.
+	let seen: Rc<RefCell<(Vec<f64>, u64)>> = Rc::default();
+	let mut ready = Vec::new();
+	for index in 0..tracks {
+		let remote = loop {
+			match viewer.consume().request(&format!("room/{index}"), None).await {
+				Ok(remote) => break remote,
+				Err(_) => kio::clock::sleep(Duration::from_millis(50)).await,
+			}
+		};
+		// A player that tolerates two seconds of delay before it skips.
+		let live = moq_net::track::Range::from(moq_net::track::Start::Live {
+			min: None,
+			max: Some(Duration::from_secs(2)),
+		});
+		ready.push(
+			remote
+				.track("audio")
+				.unwrap()
+				.subscribe(moq_net::track::Subscription::default().with_ranges([live])),
+		);
+	}
+	let write = futures_util::future::join_all(sources.into_iter().enumerate().map(|(index, mut track)| async move {
+		while track.subscription_changed().await.unwrap().is_none() {}
+		// Participants don't start on the same tick.
+		kio::clock::sleep(Duration::from_millis(500 + (index as u64 * 37) % 100)).await;
+		if index == 0 && std::env::var("DEBUG_SHORT").is_ok() {
+			println!("track 0 starts at {:.0} ms", ms());
+		}
+		for number in 0..GROUPS {
+			let frame = || {
+				let at = moq_net::Timestamp::from_millis(ms() as u64).unwrap();
+				Frame::new(at, vec![number as u8; PACKET])
+			};
+			let mut group = track.append_group(frame()).unwrap();
+			for _ in 1..PER_GROUP {
+				kio::clock::sleep(Duration::from_millis(FRAME_MS)).await;
+				group.write_frame(frame()).unwrap();
+			}
+			group.finish().unwrap();
+			kio::clock::sleep(Duration::from_millis(FRAME_MS)).await;
+		}
+		if index == 0 && std::env::var("DEBUG_SHORT").is_ok() {
+			println!("track 0 ends at {:.0} ms", ms());
+		}
+		kio::clock::sleep(Duration::from_secs(5)).await;
+		drop(track);
+	}));
+	let read = futures_util::future::join_all(ready.into_iter().map(|subscribe| {
+		let seen = seen.clone();
+		async move {
+			let mut reader = match subscribe.await {
+				Ok(reader) => reader,
+				Err(err) => panic!("subscribe failed at {:.0} ms: {err:?}", ms()),
+			};
+			let groups = async {
+				use futures_util::StreamExt;
+				let mut reads = futures_util::stream::FuturesUnordered::new();
+				loop {
+					// Read the groups already here while waiting for the next.
+					let next = {
+						let recv = std::pin::pin!(reader.recv_group());
+						let drain = std::pin::pin!(async {
+							while reads.next().await.is_some() {}
+							futures_util::future::pending::<()>().await
+						});
+						match futures_util::future::select(recv, drain).await {
+							futures_util::future::Either::Left((next, _)) => next,
+							futures_util::future::Either::Right(_) => unreachable!(),
+						}
+					};
+					let mut group = match next {
+						Ok(Some(group)) => group,
+						other => {
+							if std::env::var("DEBUG_SHORT").is_ok() {
+								println!("track ended at {:.0} ms: {:?}", ms(), other.err());
+							}
+							break;
+						}
+					};
+					let seen = seen.clone();
+					reads.push(async move {
+						let (mut count, mut warm) = (0, true);
+						while let Ok(Some(frame)) = group.read_frame().await {
+							count += 1;
+							warm = u64::from(frame.payload[0]) < WARMUP;
+							if warm {
+								continue;
+							}
+							let sent = frame.timestamp.as_millis().unwrap() as f64;
+							seen.borrow_mut().0.push(ms() - sent);
+						}
+						if count < PER_GROUP && !warm {
+							if std::env::var("DEBUG_SHORT").is_ok() {
+								println!("short: count {count} at {:.0} ms, group key {}", ms(), group.start);
+							}
+							seen.borrow_mut().1 += 1;
+						}
+					});
+				}
+				while reads.next().await.is_some() {}
+			};
+			groups.await
+		}
+	}));
+	futures_util::pin_mut!(write, read);
+	futures_util::future::select(read, write).await;
+
+	let (mut late, short) = seen.take();
+	late.sort_by(f64::total_cmp);
+	let at = |q: f64| {
+		late.get(((late.len() as f64 - 1.0) * q) as usize)
+			.copied()
+			.unwrap_or(f64::NAN)
+	};
+	println!(
+		"{cap:>11}  {tracks:>6}  {rtt:>6}  {:>11}  {:>9}  {:>6.0}  {:>6.0}  {:>6.0}  {:>10}  {short:>12}",
+		tracks * (GROUPS - WARMUP) * PER_GROUP,
+		late.len(),
+		at(0.5),
+		at(0.99),
+		at(1.0),
+		late.iter().filter(|&&l| l > 200.0).count(),
+	);
+}

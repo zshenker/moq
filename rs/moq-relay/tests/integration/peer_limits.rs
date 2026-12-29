@@ -352,3 +352,52 @@ async fn uring_peer_session_widens_quic_limits() {
 	let port = relay.quic_addr().expect("workers bound an address").port();
 	peer_widens_and_viewer_does_not(relay, port).await;
 }
+
+/// Repro: hold as many barely started streams as a relay allows, on `CONNS` connections to
+/// `127.0.0.1:RELAY_PORT`, for `HOLD` seconds.
+#[tokio::test(flavor = "multi_thread")]
+async fn stream_cost_repro() {
+	let var = |name: &str| std::env::var(name).unwrap().parse::<u64>().unwrap();
+	let _ = rind_rustls::default_provider().install_default();
+	let (port, conns, hold) = (var("RELAY_PORT") as u16, var("CONNS"), var("HOLD"));
+	let endpoint =
+		driver::endpoint::Endpoint::new(Default::default(), std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+	let mut held = Vec::new();
+	let (mut uni, mut bidi) = (0, 0);
+	for _ in 0..conns {
+		let mut tls = crate::insecure_tls();
+		tls.alpn_protocols = vec![b"moq-lite-06".to_vec()];
+		let mut config = driver::client::Config::new(std::sync::Arc::new(tls));
+		// Our own limit counts the streams we open, so raise it past the relay's.
+		config.transport.limits.max_streams = std::num::NonZeroU64::new(1_000_000);
+		let conn = endpoint
+			.connect(&config, ([127, 0, 0, 1], port).into(), "localhost")
+			.unwrap()
+			.await
+			.expect("handshake");
+		let mut setup = conn.open_uni(Default::default()).await.expect("open");
+		setup.write_all(&[0x01, 0x01, 0x00][..]).await.expect("write");
+		setup.finish();
+		kio::clock::timeout(TIMEOUT, conn.accept_uni()).await.unwrap().unwrap();
+
+		// A type byte and half a length: the relay has to keep each stream and wait.
+		let idle = Duration::from_millis(500);
+		while let Ok(stream) = kio::clock::timeout(idle, conn.open_uni(Default::default())).await {
+			let mut stream = stream.expect("open");
+			stream.write_all(&[0x00, 0x40][..]).await.expect("write");
+			uni += 1;
+			held.push((None, Some(stream), None));
+		}
+		while let Ok(stream) = kio::clock::timeout(idle, conn.open_bi(Default::default())).await {
+			let (mut send, recv) = stream.expect("open");
+			send.write_all(&[0x02, 0x40][..]).await.expect("write");
+			bidi += 1;
+			held.push((None, Some(send), Some(recv)));
+		}
+		held.push((Some(conn), None, None));
+	}
+	println!("holding {uni} uni and {bidi} bidi streams on {conns} connections");
+	tokio::time::sleep(Duration::from_secs(hold)).await;
+	let alive = held.iter().filter_map(|(conn, ..)| conn.as_ref());
+	println!("closed: {}", alive.filter(|conn| conn.close_reason().is_some()).count());
+}
